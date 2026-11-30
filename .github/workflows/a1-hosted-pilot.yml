@@ -58,6 +58,11 @@ jobs:
         if: ${{ !cancelled() && steps.node.outcome == 'success' }}
         working-directory: frontend
         run: |
+          umask 077
+          for directory in ../.local ../.local/cache ../.local/cache/npm; do
+            test ! -L "$directory"
+            install -d -m 0700 "$directory"
+          done
           npm ci
           npm run build
 
@@ -83,10 +88,7 @@ jobs:
           test -c /dev/fuse
           ls -l /dev/fuse
           umask 077
-          test ! -L .local
-          test ! -L .local/cache
-          install -d -m 0700 .local .local/cache
-          stat -c '%a %n' .local .local/cache
+          stat -c '%a %n' .local .local/cache .local/cache/npm
           log="$RUNNER_TEMP/a1-stack.log"
           if ! ./scripts/local-up.sh --demo --frontend-port 3000 >"$log" 2>&1; then
             echo 'A1 stack startup failed.'
@@ -135,6 +137,12 @@ jobs:
           curl --fail --silent --show-error --max-time 10 http://127.0.0.1:8000/health >/dev/null
           df -h "$GITHUB_WORKSPACE" "$(docker info --format '{{.DockerRootDir}}')"
           docker system df
+          oracle_id=$(docker ps --filter label=com.docker.compose.service=oracle --format '{{.ID}}')
+          test -n "$oracle_id"
+          docker inspect --format '{{range .HostConfig.Devices}}{{println .PathInContainer}}{{end}}' "$oracle_id" | grep -Fx /dev/fuse
+          docker exec "$oracle_id" test -c /dev/fuse
+          echo 'Confirmed /dev/fuse inside the running Oracle container.'
+          docker inspect --format 'Oracle image: {{.Image}}' "$oracle_id"
 
       - name: Verify Oracle TCPS and fixtures
         id: oracle
