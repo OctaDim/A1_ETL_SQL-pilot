@@ -1,0 +1,156 @@
+name: A1 hosted pilot
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  A1_SOURCE_SHA: 1923f90a157fceadc2a65ecf05b2d952180c5192
+  A1_TEST_WEB_URL: http://127.0.0.1:3000
+  NEXT_TELEMETRY_DISABLED: '1'
+
+jobs:
+  application:
+    name: A1 frontend, Python and E2E
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Check out the exact public A1 revision
+        id: checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          repository: OctaDim/A1_ETL_SQL
+          ref: 1923f90a157fceadc2a65ecf05b2d952180c5192
+          persist-credentials: false
+
+      - name: Record runner resources
+        shell: bash
+        run: |
+          test "$(git rev-parse HEAD)" = "$A1_SOURCE_SHA"
+          printf 'A1 SHA: %s\nImage: %s %s\n' "$A1_SOURCE_SHA" "$ImageOS" "$ImageVersion"
+          uname -m
+          nproc
+          free -h
+          docker version --format '{{.Server.Version}}'
+          docker compose version
+          docker_root=$(docker info --format '{{.DockerRootDir}}')
+          df -h "$GITHUB_WORKSPACE" "$RUNNER_TEMP" "$docker_root"
+
+      - name: Set up Node.js
+        id: node
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24.22.3'
+          package-manager-cache: false
+
+      - name: Set up uv and Python 3.12
+        id: uv
+        uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7
+        with:
+          version: '0.12.9'
+          python-version: '3.12'
+          enable-cache: false
+
+      - name: Build frontend
+        id: build
+        if: ${{ !cancelled() && steps.node.outcome == 'success' }}
+        working-directory: frontend
+        run: |
+          npm ci
+          npm run build
+
+      - name: Run Python unit tests
+        id: python
+        if: ${{ !cancelled() && steps.uv.outcome == 'success' }}
+        run: uv run --locked --python 3.12 python -m pytest -q tests/unit
+
+      - name: Install Chromium for the project's Playwright test
+        id: chromium
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        working-directory: frontend
+        env:
+          PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/a1-playwright
+        run: ./node_modules/.bin/playwright install --with-deps chromium --only-shell
+
+      - name: Start Oracle and the A1 demo stack
+        id: stack
+        if: ${{ !cancelled() && steps.build.outcome == 'success' && steps.uv.outcome == 'success' }}
+        shell: bash
+        run: |
+          if ! test -c /dev/fuse; then sudo modprobe fuse; fi
+          test -c /dev/fuse
+          ls -l /dev/fuse
+          umask 077
+          log="$RUNNER_TEMP/a1-stack.log"
+          if ! ./scripts/local-up.sh --demo --frontend-port 3000 >"$log" 2>&1; then
+            echo 'A1 stack startup failed.'
+            if grep -qi 'no space left' "$log"; then echo 'Disk exhaustion detected.'; fi
+            if grep -qiE 'permission denied|operation not permitted|/dev/fuse' "$log"; then echo 'Device or permission error detected.'; fi
+            if grep -qiE 'pull|загрузить.*образ' "$log"; then echo 'Oracle image pull was involved.'; fi
+            df -h "$GITHUB_WORKSPACE" "$(docker info --format '{{.DockerRootDir}}')"
+            docker ps -a --format '{{.Image}} {{.Status}}'
+            exit 1
+          fi
+          grep -Fx 'Стенд готов к работе.' "$log"
+          curl --fail --silent --show-error --max-time 10 http://127.0.0.1:8000/health >/dev/null
+          df -h "$GITHUB_WORKSPACE" "$(docker info --format '{{.DockerRootDir}}')"
+          docker system df
+
+      - name: Verify Oracle TCPS and fixtures
+        id: oracle
+        if: ${{ !cancelled() && steps.stack.outcome == 'success' }}
+        shell: bash
+        run: |
+          umask 077
+          uv run --locked --python 3.12 python -m tests.integration.test_oracle_integration >"$RUNNER_TEMP/a1-oracle.log" 2>&1
+          grep '^TCPS, ' "$RUNNER_TEMP/a1-oracle.log"
+
+      - name: Verify FastAPI and Oracle integration
+        id: api
+        if: ${{ !cancelled() && steps.stack.outcome == 'success' }}
+        shell: bash
+        run: |
+          umask 077
+          uv run --locked --python 3.12 python -m tests.integration.test_service_integration >"$RUNNER_TEMP/a1-api.log" 2>&1
+          grep -Fx 'HTTP, TCPS, Oracle reports and partner ETL: passed' "$RUNNER_TEMP/a1-api.log"
+
+      - name: Open the demo on port 3000 in headless Chromium
+        id: browser
+        if: ${{ !cancelled() && steps.stack.outcome == 'success' && steps.chromium.outcome == 'success' }}
+        working-directory: frontend
+        env:
+          PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/a1-playwright
+        shell: bash
+        run: |
+          umask 077
+          npm run test:browser >"$RUNNER_TEMP/a1-browser.log" 2>&1
+          grep '^PASS браузер:' "$RUNNER_TEMP/a1-browser.log"
+
+      - name: Stop this job's demo stack
+        if: ${{ always() && steps.stack.outcome != 'skipped' && steps.stack.outcome != '' }}
+        shell: bash
+        run: |
+          umask 077
+          timeout 120 ./scripts/local-up.sh --stop >"$RUNNER_TEMP/a1-stop.log" 2>&1
+
+      - name: Require all pilot checks to succeed
+        if: ${{ always() }}
+        shell: bash
+        env:
+          BUILD: ${{ steps.build.outcome }}
+          PYTHON: ${{ steps.python.outcome }}
+          CHROMIUM: ${{ steps.chromium.outcome }}
+          STACK: ${{ steps.stack.outcome }}
+          ORACLE: ${{ steps.oracle.outcome }}
+          API: ${{ steps.api.outcome }}
+          BROWSER: ${{ steps.browser.outcome }}
+        run: |
+          failed=0
+          for check in BUILD PYTHON CHROMIUM STACK ORACLE API BROWSER; do
+            result="${!check}"
+            printf '%s: %s\n' "$check" "${result:-missing}"
+            if [[ "$result" != success ]]; then failed=1; fi
+          done
+          exit "$failed"
