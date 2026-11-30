@@ -83,7 +83,7 @@ jobs:
                   continue
           secret_pattern = re.compile('|'.join(re.escape(item) for item in sorted(secrets, key=len, reverse=True))) if secrets else None
           lines = Path(sys.argv[1]).read_text(errors='replace').splitlines()
-          markers = ('Локальный стенд:', 'Oracle:', 'error:', 'Error response from daemon:', 'fatal:', 'Error:', 'AssertionError', 'TimeoutError:', 'TypeError:', 'ReferenceError:', 'browserType.launch:', 'page.goto:', 'page.waitFor')
+          markers = ('Локальный стенд:', 'Oracle:', 'error:', 'Error response from daemon:', 'fatal:', 'Error:', 'AssertionError', 'TimeoutError:', 'TypeError:', 'ReferenceError:', 'Ошибка браузерной проверки (', 'browserType.launch:', 'page.goto:', 'page.waitFor')
           selected = [line for line in lines if line.lstrip().startswith(markers) or re.search(r'(?:browser\.mjs:\d+|net::ERR_|ERR_ASSERTION)', line)]
           for line in selected[-5:]:
               if secret_pattern is not None:
@@ -179,6 +179,23 @@ jobs:
         shell: bash
         run: |
           umask 077
+          node --input-type=module <<'JS'
+          import { strict as assert } from "node:assert";
+          import { chromium } from "playwright";
+          const browser = await chromium.launch();
+          try {
+            const page = await browser.newPage();
+            const expectedUrl = "http://127.0.0.1:3000/";
+            const response = await page.goto(expectedUrl, { waitUntil: "domcontentloaded" });
+            assert.equal(response?.status(), 200);
+            assert.equal(page.url(), expectedUrl);
+            await page.getByRole("heading", { name: "Вход в админ-панель" }).waitFor();
+            await page.getByRole("tab", { name: "Демонстрационный вход в ETL-API", selected: true }).waitFor();
+            console.log("Chromium opened the expected A1 demo page on http://127.0.0.1:3000/.");
+          } finally {
+            await browser.close();
+          }
+          JS
           log="$RUNNER_TEMP/a1-browser.log"
           if ! npm run test:browser >"$log" 2>&1; then
             python3 "$RUNNER_TEMP/a1-failure-diagnostics.py" "$log" "$GITHUB_WORKSPACE"
