@@ -83,6 +83,10 @@ jobs:
           test -c /dev/fuse
           ls -l /dev/fuse
           umask 077
+          test ! -L .local
+          test ! -L .local/cache
+          install -d -m 0700 .local .local/cache
+          stat -c '%a %n' .local .local/cache
           log="$RUNNER_TEMP/a1-stack.log"
           if ! ./scripts/local-up.sh --demo --frontend-port 3000 >"$log" 2>&1; then
             echo 'A1 stack startup failed.'
